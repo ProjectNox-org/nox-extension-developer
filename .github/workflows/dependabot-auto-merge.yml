@@ -85,15 +85,6 @@ jobs:
           const pulls = gh(['api', `repos/${repo}/pulls?state=open&per_page=30`]);
           console.log(`Found ${pulls.length} open PR(s) in ${repo}.`);
 
-          let requiredContexts = [];
-          try {
-            const repoInfo = gh(['api', `repos/${repo}`]);
-            const req = gh(['api', `repos/${repo}/branches/${encodeURIComponent(repoInfo.default_branch)}/protection/required_status_checks`]);
-            requiredContexts = Array.isArray(req.contexts) ? req.contexts : [];
-          } catch {
-            requiredContexts = [];
-          }
-
           for (const summary of pulls) {
             const num = summary.number;
             if (summary.user?.login !== 'dependabot[bot]' || summary.user?.type !== 'Bot') {
@@ -107,10 +98,6 @@ jobs:
 
             const title = summary.title || '';
             const body = summary.body || '';
-            if (preReleaseRegex.test(title) || preReleaseRegex.test(summary.head?.ref || '')) {
-              console.log(`PR #${num}: skip pre-release (${title})`);
-              continue;
-            }
 
             const bumps = extractBumps(`${title}\n${body}`);
             if (bumps.length === 0) {
@@ -147,7 +134,8 @@ jobs:
             }
 
             const detail = gh(['api', `repos/${repo}/pulls/${num}`]);
-            if (detail.mergeable !== true || detail.mergeable_state === 'dirty' || detail.mergeable_state === 'behind') {
+            const mergeState = String(detail.mergeable_state || '').toLowerCase();
+            if (detail.mergeable !== true || !['clean', 'has_hooks'].includes(mergeState)) {
               console.log(`PR #${num}: skip mergeable=${detail.mergeable} state=${detail.mergeable_state}`);
               continue;
             }
@@ -159,14 +147,6 @@ jobs:
             );
             if (pending.length > 0 || failed.length > 0) {
               console.log(`PR #${num}: skip checks (pending=${pending.length}, failed=${failed.length})`);
-              continue;
-            }
-
-            const missingReq = requiredContexts.filter(
-              (ctx) => !checkRuns.some((c) => c.name === ctx && c.status === 'completed' && c.conclusion === 'success')
-            );
-            if (missingReq.length > 0) {
-              console.log(`PR #${num}: skip missing required checks (${missingReq.join(', ')})`);
               continue;
             }
 
