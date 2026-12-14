@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: flake-lock
@@ -38,9 +39,11 @@ jobs:
           nix flake check --no-build --all-systems
           nix build .#skill .#cli --no-link
 
-      - name: Commit updated flake.lock
+      - name: Push update branch and open PR
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BOT_PAT || github.token }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           if git diff --quiet flake.lock; then
@@ -50,9 +53,23 @@ jobs:
 
           OLD=$(git show HEAD:flake.lock | jq -r '.nodes.nixpkgs.locked.rev')
           NEW=$(jq -r '.nodes.nixpkgs.locked.rev' flake.lock)
+          BRANCH="chore/flake-lock-update"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
           git add flake.lock
           git commit -m "chore(flake): update nixpkgs input" -m "nixpkgs: ${OLD:0:12} -> ${NEW:0:12}"
+
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+
+          EXISTING=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$EXISTING" ]; then
+            if ! gh pr create -R "$REPO" --base "$BASE_BRANCH" --head "$BRANCH" \
+              --title "chore(flake): update nixpkgs input (${NEW:0:12})" \
+              --body "Atualização automática validada de \`flake.lock\` (\`nixpkgs: ${OLD:0:12} -> ${NEW:0:12}\`). Validado com \`nix flake check --no-build --all-systems\` e \`nix build .#skill .#cli --no-link\`."; then
+              echo "::warning::Branch ${BRANCH} atualizada com sucesso, mas a criação automática de PR pelo token está desabilitada nas configurações da org. Abra/mescle ${BRANCH} -> ${BASE_BRANCH}."
+            fi
+          else
+            echo "Existing flake update PR #${EXISTING} updated cleanly."
+          fi
