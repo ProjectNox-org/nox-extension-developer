@@ -1,0 +1,176 @@
+name: Dependabot Safe Auto-Merge
+
+on:
+  schedule:
+    # Runs at 04:30 and 16:30 America/Sao_Paulo (07:30 and 19:30 UTC)
+    - cron: '30 7,19 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependabot-safe-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Validate & Auto-Merge Low-Risk Dependabot PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Evaluate open Dependabot PRs and merge safely
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ALLOWED_ECOSYSTEMS: "github-actions"
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const { execFileSync } = require('node:child_process');
+
+          function gh(args) {
+            return JSON.parse(
+              execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 })
+            );
+          }
+
+          const repo = process.env.REPO;
+          const allowedEcosystems = new Set(
+            (process.env.ALLOWED_ECOSYSTEMS || 'github-actions').split(',').map((s) => s.trim()).filter(Boolean)
+          );
+
+          const fileMatchers = {
+            'github-actions': [/^\.github\/workflows\/[^/]+\.ya?ml$/],
+            npm: [/^(?:.*\/)?package(?:-lock)?\.json$/],
+            gradle: [
+              /^gradle\/libs\.versions\.toml$/,
+              /^(?:.*\/)?build\.gradle(?:\.kts)?$/,
+              /^gradle\/wrapper\/gradle-wrapper\.properties$/,
+            ],
+            pip: [/^(?:.*\/)?(?:requirements[^/]*\.txt|pyproject\.toml|uv\.lock|Pipfile\.lock)$/],
+          };
+
+          const allowedFileRegexes = [];
+          for (const eco of allowedEcosystems) {
+            if (fileMatchers[eco]) allowedFileRegexes.push(...fileMatchers[eco]);
+          }
+
+          const blockedPkgRegex =
+            /^(?:org\.jetbrains\.kotlin|com\.android\.tools\.build|gradle$|@sveltejs\/kit|drizzle-orm|puppeteer-core|sharp$|pg$|zod$|typescript$)/i;
+          const preReleaseRegex =
+            /(?:^|[-._])(?:alpha|beta|rc|dev|snapshot|preview|canary|nightly|m[0-9]+)(?:[0-9._-]|$)/i;
+
+          function parseMajor(ver) {
+            const m = String(ver || '').trim().match(/^v?(\d+)/i);
+            return m ? Number(m[1]) : null;
+          }
+
+          function extractBumps(text) {
+            const bumps = [];
+            const re = /\bBumps?\s+\[?([^\]\s]+)(?:\]\([^)]+\))?\s+from\s+`?([^\s`]+)`?\s+to\s+`?([^\s`]+)`?/gi;
+            let m;
+            while ((m = re.exec(text)) !== null) {
+              bumps.push({
+                pkg: m[1].trim(),
+                oldVer: m[2].replace(/\.+$/, ''),
+                newVer: m[3].replace(/\.+$/, ''),
+              });
+            }
+            return bumps;
+          }
+
+          const pulls = gh(['api', `repos/${repo}/pulls?state=open&per_page=30`]);
+          console.log(`Found ${pulls.length} open PR(s) in ${repo}.`);
+
+          let requiredContexts = [];
+          try {
+            const repoInfo = gh(['api', `repos/${repo}`]);
+            const req = gh(['api', `repos/${repo}/branches/${encodeURIComponent(repoInfo.default_branch)}/protection/required_status_checks`]);
+            requiredContexts = Array.isArray(req.contexts) ? req.contexts : [];
+          } catch {
+            requiredContexts = [];
+          }
+
+          for (const summary of pulls) {
+            const num = summary.number;
+            if (summary.user?.login !== 'dependabot[bot]' || summary.user?.type !== 'Bot') {
+              console.log(`PR #${num}: skip (author=${summary.user?.login})`);
+              continue;
+            }
+            if (summary.head?.repo?.full_name !== repo || summary.draft) {
+              console.log(`PR #${num}: skip (fork or draft)`);
+              continue;
+            }
+
+            const title = summary.title || '';
+            const body = summary.body || '';
+            if (preReleaseRegex.test(title) || preReleaseRegex.test(summary.head?.ref || '')) {
+              console.log(`PR #${num}: skip pre-release (${title})`);
+              continue;
+            }
+
+            const bumps = extractBumps(`${title}\n${body}`);
+            if (bumps.length === 0) {
+              console.log(`PR #${num}: skip unparsed bump format (${title})`);
+              continue;
+            }
+
+            let unsafeReason = null;
+            for (const b of bumps) {
+              if (preReleaseRegex.test(b.newVer)) {
+                unsafeReason = `pre-release (${b.pkg} -> ${b.newVer})`;
+                break;
+              }
+              if (blockedPkgRegex.test(b.pkg)) {
+                unsafeReason = `critical package (${b.pkg})`;
+                break;
+              }
+              const oldMajor = parseMajor(b.oldVer);
+              const newMajor = parseMajor(b.newVer);
+              if (oldMajor === null || newMajor === null || oldMajor !== newMajor) {
+                unsafeReason = `major/unparseable bump (${b.pkg} ${b.oldVer} -> ${b.newVer})`;
+                break;
+              }
+            }
+            if (unsafeReason) {
+              console.log(`PR #${num}: skip ${unsafeReason}`);
+              continue;
+            }
+
+            const files = gh(['api', `repos/${repo}/pulls/${num}/files?per_page=100`]).map((f) => f.filename);
+            if (files.length === 0 || files.some((f) => !allowedFileRegexes.some((re) => re.test(f)))) {
+              console.log(`PR #${num}: skip disallowed modified files (${files.join(', ')})`);
+              continue;
+            }
+
+            const detail = gh(['api', `repos/${repo}/pulls/${num}`]);
+            if (detail.mergeable !== true || detail.mergeable_state === 'dirty' || detail.mergeable_state === 'behind') {
+              console.log(`PR #${num}: skip mergeable=${detail.mergeable} state=${detail.mergeable_state}`);
+              continue;
+            }
+
+            const checkRuns = gh(['api', `repos/${repo}/commits/${detail.head.sha}/check-runs?per_page=100`]).check_runs || [];
+            const pending = checkRuns.filter((c) => c.status !== 'completed');
+            const failed = checkRuns.filter(
+              (c) => c.status === 'completed' && !['success', 'neutral', 'skipped'].includes(String(c.conclusion || '').toLowerCase())
+            );
+            if (pending.length > 0 || failed.length > 0) {
+              console.log(`PR #${num}: skip checks (pending=${pending.length}, failed=${failed.length})`);
+              continue;
+            }
+
+            const missingReq = requiredContexts.filter(
+              (ctx) => !checkRuns.some((c) => c.name === ctx && c.status === 'completed' && c.conclusion === 'success')
+            );
+            if (missingReq.length > 0) {
+              console.log(`PR #${num}: skip missing required checks (${missingReq.join(', ')})`);
+              continue;
+            }
+
+            console.log(`PR #${num}: all safety checks passed (${bumps.map((b) => `${b.pkg}:${b.oldVer}->${b.newVer}`).join(', ')}). Merging cleanly...`);
+            execFileSync('gh', ['pr', 'merge', String(num), '-R', repo, '--squash', '--delete-branch'], { stdio: 'inherit' });
+          }
+          EOF
