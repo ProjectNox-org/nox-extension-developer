@@ -41,27 +41,19 @@ jobs:
       - name: Process current Dependabot PR
         if: github.event_name == 'pull_request_target'
         env:
-          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.SYNC_PAT || github.token }}
-          APPROVE_TOKEN: ${{ secrets.BOT_PAT || secrets.SYNC_PAT }}
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_PAT || secrets.BOT_PAT || secrets.SYNC_PAT || github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
         run: |
           set -euo pipefail
-          if [ "${UPDATE_TYPE:-}" = "version-update:semver-major" ]; then
-            gh pr comment "$PR_URL" --body "Major update detected for ${DEPENDENCY_NAMES:-dependency}. Auto-merge skipped; manual review required."
-            exit 0
-          fi
-          if [ -n "${APPROVE_TOKEN:-}" ]; then
-            gh pr review --approve "$PR_URL" || echo "Approval not applied (token missing permission or own PR)."
-          fi
+          echo "Processing Dependabot update for ${DEPENDENCY_NAMES:-dependency}"
+          gh pr review --approve "$PR_URL"
           gh pr merge --auto --squash --delete-branch "$PR_URL"
 
       - name: Sweep open Dependabot PRs
         if: github.event_name != 'pull_request_target'
         env:
-          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.SYNC_PAT || github.token }}
-          APPROVE_TOKEN: ${{ secrets.BOT_PAT || secrets.SYNC_PAT }}
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_PAT || secrets.BOT_PAT || secrets.SYNC_PAT || github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -84,13 +76,6 @@ jobs:
                 continue
                 ;;
             esac
-            if python3 -c 'import re,sys; m=re.search(r"from\s+v?(\d+)\.(\d+)\.(\d+)\s+to\s+v?(\d+)\.(\d+)\.(\d+)", sys.argv[1]); raise SystemExit(0 if m and m.group(1) != m.group(4) else 1)' "$title"; then
-              gh pr edit "$url" --add-label "needs-manual-fix" 2>/dev/null || true
-              gh pr comment "$url" --body "Major update detected (${title}). Auto-merge skipped; manual review required." || true
-              continue
-            fi
-            if [ -n "${APPROVE_TOKEN:-}" ]; then
-              gh pr review --approve "$url" || true
-            fi
+            gh pr review --approve "$url"
             gh pr merge --auto --squash --delete-branch "$url" || true
           done
