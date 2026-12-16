@@ -30,7 +30,6 @@ _GRADLE_EXEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _WORKFLOW_DANGER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ('pr_target_checkout', re.compile(r'pull_request_target')),
     ('unpinned_action_tag', re.compile(r'uses:\s*[^\s@]+@(?:main|master|v\d+(?:\.\d+)*)\s*$')),
     ('secrets_exposure', re.compile(r'\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}')),
 )
@@ -99,11 +98,18 @@ def audit_untrusted_pr_or_repo(repo_path: Path | str) -> dict[str, Any]:
         for wf in sorted(wf_dir.glob('*.y*ml')):
             wtxt = wf.read_text(errors='replace')
             lines = wtxt.splitlines()
+            pr_target_lines = [i for i, ln in enumerate(lines, start=1) if 'pull_request_target' in ln]
+            pr_target_unsafe = bool(pr_target_lines) and bool(re.search(
+                r'(uses:\s*actions/checkout\b|git\s+(?:checkout|clone|fetch)\b|github\.event\.pull_request\.head\.(?:sha|ref)\b|github\.head_ref\b)',
+                wtxt,
+            ))
+            if pr_target_unsafe:
+                for i in pr_target_lines:
+                    findings.append({'severity': 'FAIL', 'kind': 'pr_target_checkout', 'file': str(wf.relative_to(root)), 'line': i})
             for kind, rx in _WORKFLOW_DANGER_PATTERNS:
                 for i, ln in enumerate(lines, start=1):
                     if rx.search(ln):
-                        sev = 'FAIL' if kind == 'pr_target_checkout' else 'WARN'
-                        findings.append({'severity': sev, 'kind': kind, 'file': str(wf.relative_to(root)), 'line': i})
+                        findings.append({'severity': 'WARN', 'kind': kind, 'file': str(wf.relative_to(root)), 'line': i})
 
     # 5. package.json install scripts
     pkg = root / 'package.json'
