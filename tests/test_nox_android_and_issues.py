@@ -31,6 +31,17 @@ class AndroidAndSecurityTests(unittest.TestCase):
             self.assertIn('untrusted_gradle_wrapper_url', kinds)
             self.assertIn('pr_target_checkout', kinds)
 
+    def test_pr_target_without_checkout_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'safe-pr'
+            (repo / '.github/workflows').mkdir(parents=True)
+            (repo / '.github/workflows/ci.yml').write_text(
+                'on:\n  pull_request_target:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n'
+            )
+            audit = nox_android.audit_untrusted_pr_or_repo(repo)
+            kinds = {f['kind'] for f in audit['findings']}
+            self.assertNotIn('pr_target_checkout', kinds)
+
     def test_security_audit_catches_tls_bypass_dex_loader_bidi_and_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / 'evil-ext'
