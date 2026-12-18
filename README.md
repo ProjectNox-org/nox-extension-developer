@@ -10,14 +10,6 @@
   Skill de código aberto para auxiliar agentes de IA na criação, correção e manutenção de extensões.
 </p>
 
-<p align="center">
-  <a href="https://livepix.gg/projectnox" target="_blank" rel="noopener noreferrer">
-    <img src="https://img.shields.io/badge/%E2%99%A1%20Apoiar%20o%20Project%20Nox-6D28D9?style=for-the-badge" alt="♡ Apoiar o Project Nox">
-  </a>
-  <br>
-  <sub>O Project Nox é mantido com o apoio da comunidade. Sua contribuição ajuda a custear nossa infraestrutura, apoiar a equipe e os colaboradores, e manter todo o ecossistema ativo, gratuito e sem anúncios.</sub>
-</p>
-
 ## O que é a Nox Extension Developer?
 
 A **Nox Extension Developer** é uma skill gratuita e de código aberto projetada para orientar agentes de inteligência artificial compatíveis no desenvolvimento, correção, atualização e revisão de extensões de mangás, animes e novels.
