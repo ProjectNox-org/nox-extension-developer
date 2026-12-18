@@ -251,7 +251,7 @@ Every report strictly distinguishes **`PASS` / `FAIL` / `INCONCLUSIVE` / `BLOCKE
 
 **Security notice:** never post passwords, tokens, API keys, or personal data in issues or PRs. Report vulnerabilities exclusively through [`SECURITY.md`](SECURITY.md).
 
-**Project Nox ecosystem:** [Official Hub](https://projectnox-org.github.io/) · [Project Nox Manga](https://github.com/ProjectNox-org/project-nox-manga) · [Importer](https://github.com/ProjectNox-org/project-nox-importer) · [Manga Extensions](https://github.com/ProjectNox-org/manga-extensoes) ([source](https://github.com/ProjectNox-org/manga-fonte-extensoes)) · [Anime Extensions](https://github.com/ProjectNox-org/anime-extensoes) ([source](https://github.com/ProjectNox-org/anime-fonte-extensoes)) · [Requests](https://github.com/ProjectNox-org/project-nox-requests) · [Tracker](https://github.com/ProjectNox-org/project-nox-tracker).
+**Project Nox ecosystem:** [Manga Extensions](https://github.com/ProjectNox-org/manga-extensoes) ([source](https://github.com/ProjectNox-org/manga-fonte-extensoes)) · [Anime Extensions](https://github.com/ProjectNox-org/anime-extensoes) ([source](https://github.com/ProjectNox-org/anime-fonte-extensoes)) · [Requests](https://github.com/ProjectNox-org/project-nox-requests) · [Tracker](https://github.com/ProjectNox-org/project-nox-tracker).
 
 ## Credits and licensing
 
