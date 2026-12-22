@@ -1,18 +1,12 @@
 name: Bot Auto-Merge
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - ready_for_review
   check_suite:
     types:
       - completed
   schedule:
-    # Lightweight safety net twice daily; primary path is event-driven above.
-    - cron: "17 6,18 * * *"
+    # Lightweight safety net for PRs/repos with no CI check_suite events.
+    - cron: "17 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -28,13 +22,6 @@ concurrency:
 jobs:
   auto-merge:
     name: Process Bot PRs
-    if: >
-      github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.draft == false &&
-       (github.event.pull_request.user.login == 'dependabot[bot]' ||
-        github.event.pull_request.user.login == 'snyk-bot' ||
-        github.event.pull_request.user.login == 'renovate[bot]' ||
-        github.event.pull_request.user.login == 'github-actions[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
