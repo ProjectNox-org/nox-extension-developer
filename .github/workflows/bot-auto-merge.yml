@@ -1,0 +1,250 @@
+name: Bot Auto-Merge
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+  check_suite:
+    types:
+      - completed
+  schedule:
+    # Lightweight safety net twice daily; primary path is event-driven above.
+    - cron: "17 6,18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+
+concurrency:
+  group: bot-auto-merge-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Process Bot PRs
+    if: >
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.draft == false &&
+       (github.event.pull_request.user.login == 'dependabot[bot]' ||
+        github.event.pull_request.user.login == 'snyk-bot' ||
+        github.event.pull_request.user.login == 'renovate[bot]' ||
+        github.event.pull_request.user.login == 'github-actions[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Evaluate and merge eligible bot PRs
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_PAT || secrets.BOT_PAT || secrets.SYNC_PAT || github.token }}
+          REPO: ${{ github.repository }}
+          SELF_WORKFLOW: "Bot Auto-Merge"
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          REPO = os.environ["REPO"]
+          SELF_WORKFLOW = os.environ["SELF_WORKFLOW"]
+          BOT_LOGINS = {
+              "dependabot[bot]",
+              "app/dependabot",
+              "snyk-bot",
+              "app/snyk-io",
+              "renovate[bot]",
+              "app/renovate",
+              "github-actions[bot]",
+              "app/github-actions",
+          }
+          DEPENDABOT_LOGINS = {"dependabot[bot]", "app/dependabot"}
+          BLOCK_LABELS = {"do-not-merge", "hold", "wip"}
+          FAIL_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+          PENDING_STATES = {"IN_PROGRESS", "QUEUED", "PENDING", "REQUESTED", "WAITING"}
+
+          def gh(*args, check=False):
+              proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if check and proc.returncode != 0:
+                  raise RuntimeError(f"gh {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+              return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+          def ensure_label(name, color, desc):
+              gh("label", "create", name, "-R", REPO, "--color", color, "--description", desc, "--force")
+
+          def has_comment_marker(pr_num, marker):
+              rc, out, _ = gh("api", f"repos/{REPO}/issues/{pr_num}/comments?per_page=100", "--jq", ".[].body")
+              return rc == 0 and marker in out
+
+          def comment_once(pr_num, marker, body):
+              if not has_comment_marker(pr_num, marker):
+                  gh("pr", "comment", str(pr_num), "-R", REPO, "--body", f"{body}\n\n<!-- {marker} -->")
+
+          def is_major_bump(title):
+              m = re.search(r"\bfrom\s+v?(\d+)\.\d+(?:\.\d+)?\s+to\s+v?(\d+)\.\d+(?:\.\d+)?", title, re.I)
+              if not m:
+                  return False
+              return int(m.group(2)) > int(m.group(1))
+
+          def get_merge_flag():
+              rc, out, _ = gh("api", f"repos/{REPO}", "--jq", "[.allow_squash_merge, .allow_merge_commit, .allow_rebase_merge] | @tsv")
+              if rc == 0 and out:
+                  sq, mg, rb = out.split("\t")
+                  if sq == "true":
+                      return "--squash"
+                  if mg == "true":
+                      return "--merge"
+                  if rb == "true":
+                      return "--rebase"
+              return "--squash"
+
+          def is_approved_on_sha(pr_num, sha):
+              rc, out, _ = gh("pr", "view", str(pr_num), "-R", REPO, "--json", "reviews", "--jq",
+                              f'[.reviews[] | select(.state == "APPROVED" and .commit.oid == "{sha}")] | length')
+              return rc == 0 and out.isdigit() and int(out) > 0
+
+          def list_open_prs():
+              rc, out, err = gh(
+                  "pr", "list", "-R", REPO, "--state", "open", "--limit", "50",
+                  "--json", "number,url,title,author,isDraft,isCrossRepository,headRefOid,mergeable,mergeStateStatus,labels,statusCheckRollup",
+              )
+              if rc != 0:
+                  print(f"::warning::Failed to list PRs: {err}")
+                  return []
+              return json.loads(out or "[]")
+
+          merge_flag = get_merge_flag()
+          prs = list_open_prs()
+          print(f"Found {len(prs)} open PR(s) in {REPO}; preferred merge flag: {merge_flag}")
+
+          for pr in prs:
+              num = pr["number"]
+              title = pr["title"]
+              author = (pr.get("author") or {}).get("login", "")
+              sha = pr.get("headRefOid", "")
+              short_sha = sha[:12]
+              labels = {l["name"].lower() for l in pr.get("labels") or []}
+
+              if author not in BOT_LOGINS:
+                  print(f"PR #{num}: skip non-allowlisted author '{author}'")
+                  continue
+              if pr.get("isCrossRepository") and author not in {"snyk-bot", "app/snyk-io"}:
+                  print(f"PR #{num}: skip cross-repo PR from '{author}'")
+                  continue
+              if pr.get("isDraft"):
+                  print(f"PR #{num}: skip draft")
+                  continue
+              if labels & BLOCK_LABELS:
+                  print(f"PR #{num}: skip blocked label {labels & BLOCK_LABELS}")
+                  continue
+
+              mergeable = pr.get("mergeable", "UNKNOWN")
+              if mergeable == "UNKNOWN":
+                  time.sleep(5)
+                  rc, fresh, _ = gh("pr", "view", str(num), "-R", REPO, "--json", "mergeable,mergeStateStatus,statusCheckRollup")
+                  if rc == 0 and fresh:
+                      pr.update(json.loads(fresh))
+                      mergeable = pr.get("mergeable", "UNKNOWN")
+
+              print(f"PR #{num} ({author}): mergeable={mergeable} state={pr.get('mergeStateStatus')} title={title}")
+
+              if mergeable == "CONFLICTING":
+                  if author in DEPENDABOT_LOGINS:
+                      marker = f"bot-automerge-rebase-{short_sha}"
+                      comment_once(num, marker, "@dependabot rebase")
+                      print(f"PR #{num}: requested Dependabot rebase for {short_sha}")
+                  else:
+                      ensure_label("auto-merge-blocked", "B60205", "Bot PR blocked from automatic merge")
+                      gh("pr", "edit", str(num), "-R", REPO, "--add-label", "auto-merge-blocked")
+                      comment_once(num, f"bot-automerge-conflict-{short_sha}",
+                                   f"Auto-merge paused: merge conflicts detected at `{short_sha}`.")
+                  continue
+
+              raw_checks = pr.get("statusCheckRollup") or []
+              checks = [
+                  c for c in raw_checks
+                  if (c.get("workflowName") or "") != SELF_WORKFLOW
+                  and (c.get("name") or "") != "Process Bot PRs"
+              ]
+              failed = []
+              pending = []
+              for c in checks:
+                  cname = c.get("name") or c.get("context") or "check"
+                  status = (c.get("status") or "").upper()
+                  concl = (c.get("conclusion") or c.get("state") or "").upper()
+                  if concl in FAIL_STATES:
+                      failed.append(f"{cname}={concl}")
+                  elif status in PENDING_STATES or concl in PENDING_STATES or (not concl and status != "COMPLETED"):
+                      pending.append(f"{cname}={status or concl or 'PENDING'}")
+
+              if failed:
+                  ensure_label("auto-merge-blocked", "B60205", "Bot PR blocked from automatic merge")
+                  gh("pr", "edit", str(num), "-R", REPO, "--add-label", "auto-merge-blocked")
+                  comment_once(
+                      num,
+                      f"bot-automerge-fail-{short_sha}",
+                      f"Auto-merge blocked because checks failed on `{short_sha}`: {', '.join(failed[:8])}.",
+                  )
+                  print(f"PR #{num}: blocked by failed checks: {failed}")
+                  continue
+
+              # Safety guard: avoid blind-merging major bumps when repo has zero CI checks
+              if not checks and is_major_bump(title):
+                  ensure_label("needs-manual-review", "D93F0B", "Major update without CI requires review")
+                  gh("pr", "edit", str(num), "-R", REPO, "--add-label", "needs-manual-review")
+                  comment_once(
+                      num,
+                      f"bot-automerge-major-{short_sha}",
+                      f"Auto-merge paused: major version bump without CI checks on `{short_sha}`. Manual review requested.",
+                  )
+                  print(f"PR #{num}: major bump with no CI checks, paused for review")
+                  continue
+
+              if not is_approved_on_sha(num, sha):
+                  rc_rev, _, err_rev = gh("pr", "review", str(num), "-R", REPO, "--approve")
+                  if rc_rev == 0:
+                      print(f"PR #{num}: approved at {short_sha}")
+                  else:
+                      print(f"PR #{num}: approve skipped/unavailable ({err_rev})")
+
+              if pending:
+                  print(f"PR #{num}: checks pending ({pending}); trying --auto merge")
+                  rc_m, _, err_m = gh("pr", "merge", str(num), "-R", REPO, "--auto", merge_flag, "--delete-branch")
+                  if rc_m == 0:
+                      print(f"PR #{num}: auto-merge enabled")
+                  elif "workflows" in err_m.lower():
+                      ensure_label("needs-manual-workflow-merge", "5319E7", "Requires workflows-scoped token or manual merge")
+                      gh("pr", "edit", str(num), "-R", REPO, "--add-label", "needs-manual-workflow-merge")
+                      comment_once(
+                          num,
+                          f"bot-automerge-wfperm-{short_sha}",
+                          "Auto-merge cannot modify `.github/workflows/*` with `GITHUB_TOKEN` (requires `AUTO_MERGE_PAT` with `workflows` scope or manual merge).",
+                      )
+                      print(f"PR #{num}: blocked by missing workflows permission")
+                  else:
+                      print(f"PR #{num}: --auto not enabled ({err_m}); check_suite trigger will finish when green")
+                  continue
+
+              # All checks green (or no checks on non-major PR) and mergeable -> direct merge
+              rc_m, out_m, err_m = gh("pr", "merge", str(num), "-R", REPO, merge_flag, "--delete-branch")
+              if rc_m == 0:
+                  print(f"PR #{num}: MERGED successfully ({merge_flag})")
+                  time.sleep(2)
+              elif "workflows" in err_m.lower():
+                  ensure_label("needs-manual-workflow-merge", "5319E7", "Requires workflows-scoped token or manual merge")
+                  gh("pr", "edit", str(num), "-R", REPO, "--add-label", "needs-manual-workflow-merge")
+                  comment_once(
+                      num,
+                      f"bot-automerge-wfperm-{short_sha}",
+                      "Auto-merge cannot modify `.github/workflows/*` with `GITHUB_TOKEN` (requires `AUTO_MERGE_PAT` with `workflows` scope or manual merge).",
+                  )
+                  print(f"PR #{num}: blocked by missing workflows permission")
+              else:
+                  print(f"::warning::PR #{num} merge did not complete: {err_m or out_m}")
+          PYEOF
