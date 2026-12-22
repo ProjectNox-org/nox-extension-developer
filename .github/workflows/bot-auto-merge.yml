@@ -4,9 +4,10 @@ on:
   check_suite:
     types:
       - completed
+  status:
   schedule:
-    # Lightweight safety net for PRs/repos with no CI check_suite events.
-    - cron: "17 */6 * * *"
+    # Lightweight safety net for PRs/repos with no CI check_suite/status events.
+    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -22,6 +23,7 @@ concurrency:
 jobs:
   auto-merge:
     name: Process Bot PRs
+    if: github.event_name != 'status' || github.event.state == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,7 +56,7 @@ jobs:
           DEPENDABOT_LOGINS = {"dependabot[bot]", "app/dependabot"}
           BLOCK_LABELS = {"do-not-merge", "hold", "wip"}
           FAIL_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
-          PENDING_STATES = {"IN_PROGRESS", "QUEUED", "PENDING", "REQUESTED", "WAITING"}
+          PENDING_STATES = {"IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "REQUESTED", "WAITING"}
 
           def gh(*args, check=False):
               proc = subprocess.run(["gh", *args], capture_output=True, text=True)
@@ -162,13 +164,21 @@ jobs:
               failed = []
               pending = []
               for c in checks:
+                  typename = c.get("__typename") or ""
                   cname = c.get("name") or c.get("context") or "check"
-                  status = (c.get("status") or "").upper()
-                  concl = (c.get("conclusion") or c.get("state") or "").upper()
-                  if concl in FAIL_STATES:
-                      failed.append(f"{cname}={concl}")
-                  elif status in PENDING_STATES or concl in PENDING_STATES or (not concl and status != "COMPLETED"):
-                      pending.append(f"{cname}={status or concl or 'PENDING'}")
+                  if typename == "StatusContext" or ("state" in c and "status" not in c and "conclusion" not in c):
+                      state = (c.get("state") or "").upper()
+                      if state in FAIL_STATES:
+                          failed.append(f"{cname}={state}")
+                      elif state in PENDING_STATES or state != "SUCCESS":
+                          pending.append(f"{cname}={state or 'PENDING'}")
+                  else:
+                      status = (c.get("status") or "").upper()
+                      concl = (c.get("conclusion") or "").upper()
+                      if concl in FAIL_STATES:
+                          failed.append(f"{cname}={concl}")
+                      elif status in PENDING_STATES or concl in PENDING_STATES or (not concl and status != "COMPLETED"):
+                          pending.append(f"{cname}={status or concl or 'PENDING'}")
 
               if failed:
                   ensure_label("auto-merge-blocked", "B60205", "Bot PR blocked from automatic merge")
